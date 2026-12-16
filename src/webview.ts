@@ -367,14 +367,28 @@ function txt(id, v) { var el = $(id); if (el) el.textContent = v; }
 var savedState = typeof vscode.getState === 'function' ? vscode.getState() : null;
 if (savedState) {
   state.action      = savedState.action      || state.action;
-  state.phase       = savedState.phase       || state.phase;
+
   state.sessionMode = savedState.sessionMode || state.sessionMode;
-  state.session     = savedState.session     || state.session;
+  // Session tokens are never restored from persisted webview state.
   state.muted       = !!savedState.muted;
   state.transcript  = Array.isArray(savedState.transcript) ? savedState.transcript : [];
   state.inProgress  = savedState.inProgress  || null;
-  state.modelConfig = normalizeModelConfig(savedState.modelConfig);
+  state.modelConfig = withoutSecrets(normalizeModelConfig(savedState.modelConfig));
 }
+
+function withoutSecrets(config) {
+  var clean = clone(config);
+  ['stt', 'llm', 'tts', 'mllm', 'avatar'].forEach(function(family) {
+    if (!clean[family]) return;
+    ['apiKey', 'key', 'secretKey', 'accessKey', 'adcCredentialsString'].forEach(function(key) {
+      delete clean[family].fields[key];
+    });
+  });
+  return clean;
+}
+
+// Immediately replace any saved state from older versions that included tokens/keys.
+persistState();
 
 function persistState() {
   if (typeof vscode.setState === 'function') {
@@ -382,11 +396,10 @@ function persistState() {
       action:      state.action,
       phase:       state.phase,
       sessionMode: state.sessionMode,
-      session:     state.session,
       muted:       state.muted,
       transcript:  state.transcript,
       inProgress:  state.inProgress,
-      modelConfig: state.modelConfig,
+      modelConfig: withoutSecrets(state.modelConfig),
     });
   }
 }

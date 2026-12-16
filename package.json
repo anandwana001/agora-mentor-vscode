@@ -58,6 +58,14 @@
       {
         "command": "agoraMentor.openCompanion",
         "title": "Agora Mentor: Open Companion Client"
+      },
+      {
+        "command": "agoraMentor.configureCredentials",
+        "title": "Agora Mentor: Configure Credentials"
+      },
+      {
+        "command": "agoraMentor.clearCredentials",
+        "title": "Agora Mentor: Clear Credentials"
       }
     ],
     "menus": {
@@ -94,11 +102,6 @@
           "default": "",
           "description": "Agora App ID used by the extension."
         },
-        "agoraMentor.appCertificate": {
-          "type": "string",
-          "default": "",
-          "description": "Agora App Certificate used locally by the extension host."
-        },
         "agoraMentor.agentUid": {
           "type": "string",
           "default": "123456",
@@ -108,16 +111,6 @@
           "type": "string",
           "default": "us",
           "description": "Agora geofence area for the agent session (us / eu / ap / cn)."
-        },
-        "agoraMentor.customerId": {
-          "type": "string",
-          "default": "",
-          "description": "(Optional) Agora Console RESTful API Customer ID. If set, Basic Auth is used instead of token auth — useful when token auth returns 401."
-        },
-        "agoraMentor.customerSecret": {
-          "type": "string",
-          "default": "",
-          "description": "(Optional) Agora Console RESTful API Customer Secret."
         }
       }
     }
@@ -126,7 +119,8 @@
     "compile": "node build.js",
     "watch": "node build.js",
     "typecheck": "tsc -p . --noEmit",
-    "package": "node build.js --minify && node_modules/.bin/vsce package --no-dependencies"
+    "package": "node build.js --minify && node_modules/.bin/vsce package --no-dependencies",
+    "test": "node --test tests/*.cjs"
   },
   "dependencies": {
     "agora-agents": "2.4.0",

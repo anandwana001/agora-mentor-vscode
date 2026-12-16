@@ -1,28 +1,46 @@
-import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { AgoraBackendClient } from './backend';
 import { buildMentorPrompt } from './prompt';
 import type { SelectedCodeContext, SessionState } from './types';
 import { buildHtml } from './webview';
+import { startCompanion } from './companion';
 
 let panel: vscode.WebviewPanel | undefined;
 let lastSelection: SelectedCodeContext | null = null;
 let activeSession: SessionState | null = null;
-let activeClient: ReturnType<typeof makeClient> | null = null;
+let activeClient: AgoraBackendClient | null = null;
+let secrets: vscode.SecretStorage;
+let companion: Awaited<ReturnType<typeof startCompanion>> | undefined;
+let starting = false;
+let stopRequested = false;
+let extensionContext: vscode.ExtensionContext;
 
 export function activate(context: vscode.ExtensionContext) {
+  secrets = context.secrets;
+  extensionContext = context;
   context.subscriptions.push(
+    vscode.commands.registerCommand('agoraMentor.configureCredentials', configureCredentials),
+    vscode.commands.registerCommand('agoraMentor.stopSession', stopActiveSession),
+    vscode.commands.registerCommand('agoraMentor.clearCredentials', async () => {
+      await stopActiveSession();
+      const providerKeys = JSON.parse(await secrets.get('agoraMentor.providerKeys') ?? '[]') as string[];
+      for (const key of providerKeys) await secrets.delete(key);
+      await secrets.delete('agoraMentor.providerKeys');
+      for (const key of ['appCertificate', 'customerId', 'customerSecret']) {
+        await secrets.delete('agoraMentor.' + key);
+      }
+      if (panel) await openOrRefresh(context, lastSelection);
+    }),
     vscode.commands.registerCommand('agoraMentor.askAboutSelection', () => {
       const sel = captureSelection();
       if (!sel) return;
       lastSelection = sel;
-      openOrRefresh(context, sel);
+      return openOrRefresh(context, sel);
     }),
 
     vscode.commands.registerCommand('agoraMentor.openPanel', () => {
-      openOrRefresh(context, lastSelection);
+      return openOrRefresh(context, lastSelection);
     }),
   );
 }
@@ -70,7 +88,7 @@ function captureSelection(): SelectedCodeContext | null {
 
 // ── Panel ─────────────────────────────────────────────────────────────────────
 
-function openOrRefresh(context: vscode.ExtensionContext, sel: SelectedCodeContext | null) {
+async function openOrRefresh(context: vscode.ExtensionContext, sel: SelectedCodeContext | null) {
   const col = vscode.window.activeTextEditor ? vscode.ViewColumn.Beside : vscode.ViewColumn.One;
 
   const mediaDir = vscode.Uri.file(path.join(context.extensionPath, 'media'));
@@ -81,7 +99,7 @@ function openOrRefresh(context: vscode.ExtensionContext, sel: SelectedCodeContex
       retainContextWhenHidden: true,
       localResourceRoots: [mediaDir],
     });
-    panel.onDidDispose(() => { panel = undefined; }, null, context.subscriptions);
+    panel.onDidDispose(() => { panel = undefined; void stopActiveSession().catch(() => {}); }, null, context.subscriptions);
     panel.webview.onDidReceiveMessage(
       (msg) => handleWebviewMessage(msg),
       null,
@@ -99,9 +117,10 @@ function openOrRefresh(context: vscode.ExtensionContext, sel: SelectedCodeContex
   const cfg = vscode.workspace.getConfiguration('agoraMentor');
   const hasCredentials = !!(
     String(cfg.get('appId') ?? '').trim() &&
-    String(cfg.get('appCertificate') ?? '').trim()
+    (await secrets.get('agoraMentor.appCertificate'))?.trim()
   );
 
+  if (!panel) return;
   panel.webview.html = buildHtml(panel.webview, sel, rtcSdkUri.toString(), rtmSdkUri.toString(), hasCredentials);
   panel.reveal(col);
 }
@@ -113,51 +132,56 @@ function send(msg: object) {
 // ── Message handler ───────────────────────────────────────────────────────────
 
 async function handleWebviewMessage(msg: any) {
+  if (!msg || typeof msg !== 'object') return;
   switch (msg.type) {
     case 'start-session': {
+      if (starting || activeSession) {
+        send({ type: 'session-error', text: 'Stop the current session before starting another.' });
+        return;
+      }
       if (!lastSelection) {
         send({ type: 'session-error', text: 'No code selected — right-click on code first.' });
         return;
       }
+      starting = true;
+      stopRequested = false;
       const sessionMode = (msg as { mode?: string }).mode ?? 'voice';
       send({ type: 'session-phase', phase: 'starting', text: 'Starting Agora session…' });
       try {
-        const client = makeClient();
+        const client = await makeClient();
         activeClient = client;
         const promptFromMsg = (msg as { prompt?: string }).prompt;
         const prompt =
           typeof promptFromMsg === 'string' && promptFromMsg.trim()
             ? promptFromMsg
             : buildMentorPrompt(lastSelection, msg.action ?? 'explain');
-        const result = await client.startSession(prompt, lastSelection, msg.modelConfig, sessionMode === 'chat');
+        const result = await client.startSession(prompt, lastSelection, await resolveProviderSecrets(msg.modelConfig), sessionMode === 'chat');
         activeSession = result.session;
+        if (stopRequested || !panel) {
+          await stopActiveSession();
+          break;
+        }
         send({ type: 'session-live', session: result.session, mode: sessionMode });
         if (sessionMode === 'voice') {
-          openCompanionInBrowser(result.session as Record<string, unknown>);
+          await openCompanionInBrowser(result.session as Record<string, unknown>);
           vscode.window.showInformationMessage('Agora Mentor: browser companion opened — click Join Session.');
         } else {
           vscode.window.showInformationMessage('Agora Mentor: chat session started — type below to talk to the AI Mentor.');
         }
-      } catch (e) {
-        activeClient = null;
-        const text = e instanceof Error ? e.message : String(e);
+      } catch {
+        await stopActiveSession().catch(() => {});
+        const text = 'Could not start the session. Check App ID in settings and Configure Credentials, then retry.';
         send({ type: 'session-error', text });
         vscode.window.showErrorMessage('Agora Mentor: ' + text);
+      } finally {
+        starting = false;
+        if (!activeSession) activeClient = null;
       }
       break;
     }
     case 'stop-session': {
-      try {
-        const client = activeClient ?? makeClient();
-        await client.stopSession(activeSession?.agentId);
-      } catch (e) {
-        const text = e instanceof Error ? e.message : String(e);
-        vscode.window.showErrorMessage('Agora Mentor: ' + text);
-      } finally {
-        activeSession = null;
-        activeClient = null;
-        send({ type: 'session-phase', phase: 'idle', text: 'Session ended.' });
-      }
+      try { await stopActiveSession(); }
+      catch { send({ type: 'session-error', text: 'Could not stop the session. Please retry.' }); }
       break;
     }
     case 'chat-message': {
@@ -177,14 +201,14 @@ async function handleWebviewMessage(msg: any) {
           activeClient = null;
           send({ type: 'session-phase', phase: 'idle', text: 'Session ended — the agent timed out. Start a new chat to continue.' });
         } else {
-          send({ type: 'session-error', text: 'Chat failed: ' + errText });
+          send({ type: 'session-error', text: 'Chat failed. Check credentials and retry.' });
         }
-        vscode.window.showErrorMessage('Agora Mentor: ' + errText);
+        vscode.window.showErrorMessage('Agora Mentor: chat request failed.');
       }
       break;
     }
     case 'open-settings': {
-      vscode.commands.executeCommand('workbench.action.openSettings', 'agoraMentor');
+      await configureCredentials();
       break;
     }
     case 'toast': {
@@ -194,18 +218,27 @@ async function handleWebviewMessage(msg: any) {
   }
 }
 
-function openCompanionInBrowser(session: Record<string, unknown>) {
-  if (!session || typeof session !== 'object' || !('appId' in session)) {
-    throw new Error('Agora session payload is missing appId. The session did not initialize correctly.');
+async function stopActiveSession() {
+  stopRequested = true;
+  await activeClient?.stopSession(activeSession?.agentId);
+  companion?.close();
+  companion = undefined;
+  if (starting && !activeSession) return;
+  activeSession = null;
+  activeClient = null;
+  send({ type: 'session-phase', phase: 'idle', text: 'Session ended.' });
+}
+
+async function openCompanionInBrowser(session: Record<string, unknown>) {
+  companion?.close();
+  companion = await startCompanion(buildCompanionHtml(session), stopActiveSession);
+  if (!await vscode.env.openExternal(vscode.Uri.parse(companion.url))) {
+    throw new Error('Could not open the microphone companion.');
   }
-  const html = buildCompanionHtml(session);
-  const tmpFile = path.join(os.tmpdir(), `agora-mentor-companion-${Date.now()}.html`);
-  fs.writeFileSync(tmpFile, html, 'utf8');
-  vscode.env.openExternal(vscode.Uri.file(tmpFile));
 }
 
 function buildCompanionHtml(session: Record<string, unknown>): string {
-  const s = JSON.stringify(session ?? {});
+  const s = JSON.stringify(session ?? {}).replace(/</g, '\\u003c');
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -269,19 +302,10 @@ var chunkBuffers = {};
 var sessionEnded = false;
 
 function stopAgentRemote() {
-  if (!SESSION.stopUrl || sessionEnded) return;
+  if (sessionEnded) return;
   sessionEnded = true;
-  try {
-    // keepalive: true lets this fetch complete even while the page is unloading
-    fetch(SESSION.stopUrl, {
-      method: 'POST',
-      keepalive: true,
-      headers: Object.assign(
-        { 'Content-Type': 'application/json' },
-        SESSION.stopAuth ? { Authorization: SESSION.stopAuth } : {}
-      ),
-    });
-  } catch (_) {}
+  // No REST credentials leave the host; this same-origin request asks it to stop.
+  fetch(location.pathname + '/stop', { method: 'POST', keepalive: true }).catch(function() {});
 }
 
 function showSessionEnded(reason) {
@@ -485,16 +509,60 @@ window.addEventListener('beforeunload', function() {
 </html>`;
 }
 
-function makeClient() {
+async function configureCredentials() {
+  if (starting || activeSession) {
+    vscode.window.showInformationMessage('Stop the current session before changing credentials.');
+    return;
+  }
+  for (const [key, label] of [
+    ['appCertificate', 'Agora App Certificate'],
+    ['customerId', 'Agora REST Customer ID (optional)'],
+    ['customerSecret', 'Agora REST Customer Secret (optional)'],
+  ]) {
+    const value = await vscode.window.showInputBox({
+      title: label, password: true, ignoreFocusOut: true,
+      prompt: 'Stored in VS Code SecretStorage. Leave blank to keep the current value.',
+    });
+    if (value === undefined) return;
+    if (value.trim()) await secrets.store('agoraMentor.' + key, value.trim());
+  }
+  if (panel) await openOrRefresh(extensionContext, lastSelection);
+}
+
+async function makeClient() {
   const c = vscode.workspace.getConfiguration('agoraMentor');
+  const appCertificate = await secrets.get('agoraMentor.appCertificate');
+  if (!appCertificate) throw new Error('Run Agora Mentor: Configure Credentials first.');
   return new AgoraBackendClient({
-    appId:          String(c.get('appId')          ?? '').trim(),
-    appCertificate: String(c.get('appCertificate') ?? '').trim(),
-    agentUid:       String(c.get('agentUid')       ?? '123456').trim(),
-    geofence:       String(c.get('geofence')       ?? 'us').trim(),
-    customerId:     String(c.get('customerId')     ?? '').trim() || undefined,
-    customerSecret: String(c.get('customerSecret') ?? '').trim() || undefined,
+    appId: String(c.get('appId') ?? '').trim(),
+    appCertificate,
+    agentUid: String(c.get('agentUid') ?? '123456').trim(),
+    geofence: String(c.get('geofence') ?? 'us').trim(),
+    customerId: await secrets.get('agoraMentor.customerId'),
+    customerSecret: await secrets.get('agoraMentor.customerSecret'),
   });
 }
 
-export function deactivate() {}
+async function resolveProviderSecrets(config: import('./types').ModelConfig | undefined) {
+  if (!config) return undefined;
+  const copy = JSON.parse(JSON.stringify(config)) as import('./types').ModelConfig;
+  for (const family of ['stt', 'llm', 'tts', 'mllm', 'avatar'] as const) {
+    const selection = copy[family];
+    if (!selection) continue;
+    for (const key of ['apiKey', 'key', 'secretKey', 'accessKey', 'adcCredentialsString']) {
+      const storageKey = `agoraMentor.provider.${family}.${selection.provider}.${key}`;
+      if (selection.fields[key]?.trim()) {
+        await secrets.store(storageKey, selection.fields[key].trim());
+        const keys = new Set<string>(JSON.parse(await secrets.get('agoraMentor.providerKeys') ?? '[]'));
+        keys.add(storageKey);
+        await secrets.store('agoraMentor.providerKeys', JSON.stringify([...keys]));
+      } else {
+        const stored = await secrets.get(storageKey);
+        if (stored) selection.fields[key] = stored;
+      }
+    }
+  }
+  return copy;
+}
+
+export async function deactivate() { await stopActiveSession(); }

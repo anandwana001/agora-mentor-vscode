@@ -71,17 +71,18 @@ The extension keeps the browser companion and the VS Code panel in sync through 
 
 ## Configuration
 
-Set these values in VS Code settings:
+Set `agoraMentor.appId`, `agoraMentor.agentUid`, and `agoraMentor.geofence` in VS Code settings. Run **Agora Mentor: Configure Credentials** to enter the App Certificate and optional REST Customer ID/Secret in password prompts. These values are stored in VS Code's encrypted `SecretStorage`, and only the extension host reads them.
 
-- `agoraMentor.appId`
-- `agoraMentor.appCertificate`
-- `agoraMentor.agentUid`
-- `agoraMentor.geofence`
-- `agoraMentor.customerId` optional, enables Basic Auth for the REST call
-- `agoraMentor.customerSecret` optional, works with `customerId`
+If upgrading from 0.1.2, re-enter these credentials with the new command and remove `agoraMentor.appCertificate`, `agoraMentor.customerId`, and `agoraMentor.customerSecret` from user/workspace settings. Rotate any REST credentials used by the previous browser companion, which embedded them in temporary HTML; delete old `agora-mentor-companion-*.html` files from your system temporary directory. The extension does not read legacy plaintext credentials.
+
+The microphone companion is now served from an ephemeral `127.0.0.1` port with an unpredictable session path and no-store responses. No companion HTML is written to disk. Only expiring RTC/RTM client tokens reach the browser and webview. Authenticated start, chat, and stop operations run in the extension host; the companion requests stop through its same-origin loopback endpoint, which rejects other origins and hosts. Closing the panel or deactivating the extension stops the agent and closes the server. A failed remote stop remains retryable. This local browser companion requires VS Code running locally on the same computer as the browser.
+
+Provider keys entered in the model picker are saved in `SecretStorage` when starting a session and reused for that provider; they are omitted from persisted webview state, as are session tokens. To remove stored credentials and provider keys, run **Agora Mentor: Clear Credentials**.
 
 ## Commands
 
+- `Agora Mentor: Configure Credentials`
+- `Agora Mentor: Clear Credentials`
 - `Agora Mentor: Open Panel`
 - `Agora Mentor: Ask About Selection`
 - `Agora Mentor: Start Session`
@@ -103,4 +104,4 @@ Set these values in VS Code settings:
 - **Chat not responding:** Confirm the session started (status pill shows "live") and the chat input is enabled. If it times out, start a new chat session.
 - **Browser mic silent:** Click the mic control in the companion window after the session starts.
 - **Session won't stop:** Use `Agora Mentor: Stop Session` from the command palette and wait for idle.
-- **Credential errors:** Verify `App ID`, `App Certificate`, and optional REST credentials in Settings.
+- **Credential errors:** Verify App ID in Settings and re-enter secrets using Configure Credentials.
